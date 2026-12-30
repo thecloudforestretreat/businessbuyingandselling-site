@@ -10,6 +10,15 @@
      history under the controlled owner account. Load gtag.js once, then
      configure each destination exactly once. */
   var GA4_IDS = ["G-EH99SDCSFD", "G-EZNS547QYN"];
+  var sellerPath = "/seller-financing-calculator/";
+  var isSeller = window.location.pathname.replace(/\/?$/, "/") === sellerPath;
+  var sellerQA = isSeller && new URLSearchParams(window.location.search).get("bbas_qa") === "seller";
+  var tagState = "pending";
+
+  function sellerOptOut() {
+    return window.__BBAS_ANALYTICS_DISABLED__ === true || navigator.globalPrivacyControl === true || navigator.doNotTrack === "1";
+  }
+
   var SCROLL_DEPTHS = [25, 50, 75, 90, 100];
   var sentScrollDepths = {};
   var formStarted = {};
@@ -47,12 +56,24 @@
     }
   }
 
+  function calculatorLocation() {
+    var url = new URL(sellerPath, window.location.origin);
+    if (!sellerQA) {
+      var source = new URLSearchParams(window.location.search);
+      ["utm_source", "utm_medium", "utm_campaign"].forEach(function (field) {
+        var value = source.get(field);
+        if (value && /^[a-zA-Z0-9 _.-]{1,100}$/.test(value)) url.searchParams.set(field, value);
+      });
+    }
+    return url.href;
+  }
+
   function getPagePayload() {
     return {
       page_title: document.title || "",
-      page_location: window.location.href,
-      page_path: window.location.pathname + window.location.search,
-      canonical_url: getCanonical(),
+      page_location: isSeller ? calculatorLocation() : window.location.href,
+      page_path: isSeller ? sellerPath : window.location.pathname + window.location.search,
+      canonical_url: isSeller ? window.location.origin + sellerPath : getCanonical(),
       page_type: getPageType(),
       primary_goal: getPrimaryGoal(),
       content_group: getPageType()
@@ -69,6 +90,10 @@
     if (!existing) {
       var script = document.createElement("script");
       script.async = true;
+      if (isSeller) {
+        script.onload = function () { tagState = "loaded"; };
+        script.onerror = function () { tagState = "unavailable"; };
+      }
       script.src = "https://www.googletagmanager.com/gtag/js?id=" + encodeURIComponent(GA4_IDS[0]);
       document.head.appendChild(script);
     }
@@ -78,9 +103,9 @@
 
       /* Send the standard GA4 page_view with page title/location/path so
          Realtime and Pages reports show page names correctly. */
-      GA4_IDS.forEach(function (id) {
+      (sellerQA ? GA4_IDS.slice(0, 1) : GA4_IDS).forEach(function (id) {
         window.gtag("config", id, Object.assign({
-          send_page_view: true
+          send_page_view: !sellerQA
         }, getPagePayload()));
       });
 
@@ -88,7 +113,32 @@
     }
   }
 
+  // One random receipt per completed calculation. Never serialize form fields.
+  function recordSeller() {
+    var receipt = window.crypto.randomUUID ? window.crypto.randomUUID() :
+      Array.from(window.crypto.getRandomValues(new Uint8Array(16)), function (b) { return b.toString(16).padStart(2, "0"); }).join("");
+    var name = sellerQA ? (window.innerWidth < 768 ? "qa_seller_mobile" : "qa_seller_desktop") : "calculator_submit";
+    var payload = Object.assign({}, getPagePayload(), {
+      event_id: receipt, calculator_id: "seller_financing",
+      event_label: "Calculate seller financing", event_category: "interaction",
+      event_location: "seller_financing", event_section: "calculator", event_goal: getPrimaryGoal(),
+      qa_test: sellerQA ? 1 : 0, tag_state: tagState,
+      send_to: sellerQA ? GA4_IDS[0] : GA4_IDS.slice()
+    });
+    // Either collection channel may be blocked or unavailable on its own.
+    try {
+      ensureAnalytics();
+      if (typeof window.gtag === "function") window.gtag("event", name, payload);
+    } catch (_) {}
+    trackFirstParty(name, payload);
+  }
+
   function track(eventName, params) {
+    if (isSeller) {
+      if (sellerOptOut()) return;
+      if (eventName === "calculator_submit" && params && params.calculator_id === "seller_financing") return recordSeller();
+      if (sellerQA) return;
+    }
     ensureAnalytics();
     var payload = Object.assign({}, getPagePayload(), params || {});
     if (typeof window.gtag === "function") window.gtag("event", eventName, payload);
@@ -112,14 +162,15 @@
        Keeping them out of this browser-side allowlist prevents duplicate CRM
        events while still sending the GA4 conversion event below. */
     var allowed = ["page_view_enhanced", "listing_click", "listing_inquiry", "listing_filter", "form_start", "calculator_submit", "email_click", "phone_click", "private_access_requested"];
-    if (allowed.indexOf(eventName) === -1) return;
+    var receipt = isSeller && payload.calculator_id === "seller_financing" && payload.event_id;
+    if (!receipt && allowed.indexOf(eventName) === -1) return;
     var params = new URLSearchParams(window.location.search);
     var listingId = (document.body && document.body.getAttribute("data-listing-id")) || payload.listing_id || "";
     var event = {
       event_name: eventName,
       listing_id: listingId,
       page_path: window.location.pathname,
-      session_id: trackingSessionId(),
+      session_id: sellerQA ? "" : trackingSessionId(),
       source: params.get("utm_source") || "",
       medium: params.get("utm_medium") || "",
       campaign: params.get("utm_campaign") || "",
@@ -130,6 +181,20 @@
         lead_type: payload.lead_type || ""
       }
     };
+    if (receipt) {
+      event.page_path = sellerPath;
+      event.metadata.event_id = receipt;
+      event.metadata.calculator_id = payload.calculator_id;
+      event.metadata.event_section = "calculator";
+      event.metadata.tag_state = payload.tag_state;
+      event.metadata.qa_test = payload.qa_test;
+      var campaign = new URL(payload.page_location).searchParams;
+      event.source = campaign.get("utm_source") || "";
+      event.medium = campaign.get("utm_medium") || "";
+      event.campaign = campaign.get("utm_campaign") || "";
+      if (sellerQA) event.session_id = "";
+      return sendCalculation(JSON.stringify(event));
+    }
     var data = JSON.stringify(event);
     try {
       if (navigator.sendBeacon) {
@@ -138,6 +203,24 @@
         fetch("/api/events", { method: "POST", headers: { "content-type": "application/json" }, body: data, keepalive: true }).catch(function(){});
       }
     } catch (e) {}
+  }
+
+  function sendCalculation(data) {
+    // Retry a refused or lost write with the same ID, without resending GA4.
+    function post() {
+      return fetch("/api/events", {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: data, keepalive: true
+      });
+    }
+    function fallback() {
+      try { navigator.sendBeacon("/api/events", new Blob([data], { type: "application/json" })); } catch (_) {}
+    }
+    try {
+      post().then(function (response) {
+        if (response.status >= 500) fallback();
+      }, fallback);
+    } catch (_) { fallback(); }
   }
 
   window.BBAS = window.BBAS || {};
@@ -275,6 +358,8 @@
       var explicit = closest(e.target, "[data-analytics-event]");
       var explicitTracked = false;
 
+      // An older cached button must not also count the click.
+      if (isSeller && explicit && explicit.getAttribute("data-analytics-event") === "calculator_submit") return;
       if (explicit) {
         explicitTracked = true;
         track(explicit.getAttribute("data-analytics-event") || "cta_click", {
@@ -442,6 +527,10 @@
   }
 
   function boot() {
+    if (isSeller && (sellerOptOut() || sellerQA)) {
+      initMobileNavBoot();
+      return;
+    }
     ensureAnalytics();
     initFormHelpers();
     initMobileNavBoot();
