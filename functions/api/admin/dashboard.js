@@ -14,7 +14,7 @@ export async function onRequestGet(context) {
     db.prepare(`SELECT listing_id, COUNT(*) AS views FROM activity_events
       WHERE event_name IN ('listing_click','page_view_enhanced') AND listing_id IS NOT NULL
       AND datetime(created_at) >= datetime('now','-30 days') GROUP BY listing_id ORDER BY views DESC LIMIT 8`),
-    db.prepare(`SELECT event_name, listing_id, page_path, created_at FROM activity_events ORDER BY created_at DESC LIMIT 20`),
+    db.prepare(`SELECT event_name, listing_id, page_path, created_at FROM activity_events WHERE event_name NOT IN ('qa_seller_desktop','qa_seller_mobile') ORDER BY created_at DESC LIMIT 20`),
     db.prepare(`SELECT id, listing_id, first_name, last_name, email, status, next_follow_up, created_at FROM inquiries ORDER BY created_at DESC LIMIT 12`)
   ]);
   return json({ ok: true, metrics: {
